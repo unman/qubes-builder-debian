@@ -1,0 +1,150 @@
+#!/bin/bash
+# vim: set ts=4 sw=4 sts=4 et :
+
+if [ "$VERBOSE" -ge 2 -o "$DEBUG" == "1" ]; then
+    set -x
+fi
+
+# ------------------------------------------------------------------------------
+# Configuration
+# $1: chroot directory [chroot-trusty ]
+# $2: distribution [trusty ]
+# ------------------------------------------------------------------------------
+DIR=$1
+DIST=$2
+
+set -e
+
+# ------------------------------------------------------------------------------
+# Build packages to be installed to allow building of Qubes modules
+# ------------------------------------------------------------------------------
+BUILDPACKAGES="reprepro build-essential devscripts git git-buildpackage pbuilder debhelper quilt libxen-dev libpulse-dev libtool automake xorg-dev xutils-dev libxdamage-dev libxcomposite-dev libxt-dev libx11-dev equivs"
+if [ ${DIST} == 'jammy' ]; then
+  BUILDPACKAGES+=" python-is-python3"
+else
+  BUILDPACKAGES+=" python"
+fi
+if [ "0${BUILDER_TURBO_MODE}" -gt 0 ]; then
+    APT_GET_OPTIONS+=" -o Dpkg::Options::=--force-unsafe-io"
+    eatmydata_maybe=eatmydata
+fi
+APT_GET_OPTIONS+=" -o Acquire::Retries=3"
+
+if [ -n "${REPO_PROXY}" ]; then
+    APT_GET_OPTIONS+=" -o Acquire::http::Proxy=${REPO_PROXY}"
+    DEBOOTSTRAP_PREFIX+=" env http_proxy=${REPO_PROXY}"
+fi
+
+INITIAL=
+
+if ! [ -d $DIR/home/user ]; then
+    # --------------------------------------------------------------------------
+    # Install Ubuntu choot if /home/user does not exist (initial run)
+    # --------------------------------------------------------------------------
+    INITIAL=1
+    mkdir -p $DIR
+    echo "-> Installing Ubuntu build chroot..."
+    retry=0
+    apt_https_pkgs="apt-transport-https,ca-certificates"
+    while ! COMPONENTS="" $DEBOOTSTRAP_PREFIX debootstrap --arch=amd64 \
+                --include=ncurses-term,ubuntu-keyring,$eatmydata_maybe \
+                --keyring=${DEBIAN_PLUGIN_DIR}/keys/$DIST-ubuntu-archive-keyring.gpg \
+                $DIST $DIR http://archive.ubuntu.com/ubuntu
+    do
+        if [ $retry -le 3 ]; then
+            cat "$DIR/debootstrap/debootstrap.log"
+            echo "Error in debootstrap. Sleeping 60 sec before retrying..."
+            retry=$((retry + 1))
+            sleep 60
+        else
+            cat "$DIR/debootstrap/debootstrap.log"
+            echo "Error in debootstrap. Aborting due to too much retries."
+            exit 1
+        fi
+    done
+
+    # --------------------------------------------------------------------------
+    # Set up a temporary policy-rc.d to prevent apt from starting services
+    # on package installation
+    # --------------------------------------------------------------------------
+    cat > $DIR/usr/sbin/policy-rc.d <<EOF
+#!/bin/sh
+return 101 # Action forbidden by policy
+EOF
+    chmod 755 $DIR/usr/sbin/policy-rc.d
+
+    # --------------------------------------------------------------------------
+    # Add some groups and users
+    # --------------------------------------------------------------------------
+    [ -n "$SUDO_UID" ] && USER_OPTS="-u $SUDO_UID"
+    [ -n "$USER_UID" ] && USER_OPTS="-u $USER_UID"
+
+    # Added -f to ignore if group already exists
+    if [ -n "$USER_GID" ]; then
+        chroot $DIR groupadd -f -g $USER_GID user
+    elif [ -n "$SUDO_GID" ]; then
+        chroot $DIR groupadd -f -g $SUDO_GID user
+    else
+        chroot $DIR groupadd user
+    fi
+    chroot $DIR sh -c "useradd -g user $USER_OPTS -m user;su -c 'mkdir qubes-src' - user"
+
+    # --------------------------------------------------------------------------
+    # /dev/null should be 0666
+    # --------------------------------------------------------------------------
+    chroot $DIR sh -c "chmod 0666 /dev/null"
+else
+    # --------------------------------------------------------------------------
+    # /home/user directory already exists, so above stage already complete so
+    # temporary remove builder repo, it will be recreated at the end of this
+    # script
+    # --------------------------------------------------------------------------
+    rm -f $DIR/etc/apt/sources.list.d/qubes-builder.list
+
+    # update chroot
+    chroot $DIR apt-get $APT_GET_OPTIONS update
+    # check for CVE-2016-1252 - directly after debootstrap, still vulnerable
+    # apt is installed
+    wc -L "${DIR}/var/lib/apt/lists/"*InRelease | awk '$1 > 1024 {print; exit 1}'
+    chroot $DIR $eatmydata_maybe apt-get $APT_GET_OPTIONS -y upgrade
+fi
+
+# ------------------------------------------------------------------------------
+# Mount /proc within chroot environment
+# ------------------------------------------------------------------------------
+if ! [ -r $DIR/proc/cpuinfo ]; then
+    mount -t proc proc $DIR/proc
+fi
+
+# ------------------------------------------------------------------------------
+# Add universe to sources.list
+# ------------------------------------------------------------------------------
+sed -i "s/${DIST} main\s*$/${DIST} main universe/g" $DIR/etc/apt/sources.list
+chroot $DIR apt-get $APT_GET_OPTIONS update
+# check for CVE-2016-1252 - directly after debootstrap, still vulnerable
+# apt is installed
+wc -L "${DIR}/var/lib/apt/lists/"*InRelease | awk '$1 > 1024 {print; exit 1}'
+
+# ------------------------------------------------------------------------------
+# Install all build packages specified
+# ------------------------------------------------------------------------------
+chroot $DIR $eatmydata_maybe apt-get $APT_GET_OPTIONS -y install $BUILDPACKAGES
+
+if [ $DIST = trusty ]; then
+# Install pulseaudio5
+chroot $DIR apt-get $APT_GET_OPTIONS install -y software-properties-common
+chroot $DIR add-apt-repository -y ppa:ubuntu-audio-dev/pulse-testing
+chroot $DIR apt-get $APT_GET_OPTIONS update
+# check for CVE-2016-1252 - directly after debootstrap, still vulnerable
+# apt is installed
+fi
+wc -L "${DIR}/var/lib/apt/lists/"*InRelease | awk '$1 > 1024 {print; exit 1}'
+chroot $DIR apt-get $APT_GET_OPTIONS install -y libpulse-dev
+
+# ------------------------------------------------------------------------------
+# Update Ubuntu apt sources list to use local qubes repo
+# ------------------------------------------------------------------------------
+cat > $DIR/etc/apt/sources.list.d/qubes-builder.list <<EOF
+deb [trusted=yes] file:/tmp/qubes-deb $DIST main
+EOF
+

@@ -31,7 +31,7 @@ done
 # ------------------------------------------------------------------------------
 # Build dependencies to be installed to allow building of Qubes modules
 # ------------------------------------------------------------------------------
-BUILDPACKAGES="reprepro build-essential devscripts git git-buildpackage debhelper quilt python libtool automake"
+BUILDPACKAGES="reprepro build-essential devscripts git git-buildpackage debhelper quilt python3 libtool automake"
 if [ "0${BUILDER_TURBO_MODE}" -gt 0 ]; then
     APT_GET_OPTIONS+=" -o Dpkg::Options::=--force-unsafe-io"
     eatmydata_maybe=eatmydata
@@ -49,12 +49,24 @@ if ! [ -d $DIR/home/user ]; then
     # --------------------------------------------------------------------------
     mkdir -p $DIR
     echo "-> Installing debian build chroot..."
+    retry=0
     apt_https_pkgs="apt-transport-https,ca-certificates"
-    COMPONENTS="" $DEBOOTSTRAP_PREFIX debootstrap --arch=amd64 \
+    while ! COMPONENTS="" $DEBOOTSTRAP_PREFIX debootstrap --arch=amd64 \
                 --include=ncurses-term,debian-keyring,$apt_https_pkgs,$eatmydata_maybe \
                 --keyring=${DEBIAN_PLUGIN_DIR}keys/$DIST-debian-archive-keyring.gpg \
-                $DIST $DIR http://HTTPS///deb.debian.org/debian \
-                || { echo "Error in debootstrap"; exit 1; }
+                $DIST $DIR http://HTTPS///deb.debian.org/debian
+    do
+        if [ $retry -le 3 ]; then
+            cat "$DIR/debootstrap/debootstrap.log"
+            echo "Error in debootstrap. Sleeping 60 sec before retrying..."
+            retry=$((retry + 1))
+            sleep 60
+        else
+            cat "$DIR/debootstrap/debootstrap.log"
+            echo "Error in debootstrap. Aborting due to too much retries."
+            exit 1
+        fi
+    done
 
     # --------------------------------------------------------------------------
     # Set up a temporary policy-rc.d to prevent apt from starting services
@@ -93,6 +105,9 @@ else
     # script
     # --------------------------------------------------------------------------
     rm -f $DIR/etc/apt/sources.list.d/qubes-builder.list
+
+    # update resolv.conf before calling apt-get
+    cp -f /etc/resolv.conf "${DIR}/etc/resolv.conf"
 
     # update chroot
     chroot $DIR apt-get $APT_GET_OPTIONS update
@@ -140,6 +155,12 @@ add_repo() {
     fi
 }
 
+del_repo() {
+    local repo="$1"
+    fgrep -v "$repo" "${DIR}/etc/apt/sources.list" > "${DIR}/etc/apt/sources.list.new"
+    mv "${DIR}/etc/apt/sources.list.new" "${DIR}/etc/apt/sources.list"
+}
+
 if [ "$DIST" == "wheezy" ]; then
     # Looks like a SID only package is being used to build packages
     # there is a backport available for wheezy
@@ -149,17 +170,27 @@ if [ "$DIST" == "wheezy" ]; then
     chroot $DIR $eatmydata_maybe apt-get $APT_GET_OPTIONS -t wheezy-backports install -y dh-systemd config-package-dev
 fi
 
+if [ "$DIST" == "stretch" ]; then
+    # add stretch-security early, because before updating gnutls from there,
+    # https://deb.qubes-os.org won't work (bugs.debian.org/961889)
+    add_repo "deb https://deb.debian.org/debian-security stretch/updates main"
+    chroot $DIR apt-get $APT_GET_OPTIONS update
+    chroot $DIR $eatmydata_maybe apt-get $APT_GET_OPTIONS upgrade -y
+fi
+
 # ------------------------------------------------------------------------------
 # Install Debian source repo
 # ------------------------------------------------------------------------------
 add_repo "deb-src http://HTTPS///deb.debian.org/debian ${DIST} main"
 
+del_repo "//deb.qubes-os.org/"
+
 if [ -n "$USE_QUBES_REPO_VERSION" ]; then
-    add_repo "deb [arch=amd64] http://HTTPS///deb.qubes-os.org/r${USE_QUBES_REPO_VERSION}/vm $DIST main"
+    add_repo "deb [arch=amd64 signed-by=/usr/share/keyrings/qubes-archive-keyring.asc] http://HTTPS///deb.qubes-os.org/r${USE_QUBES_REPO_VERSION}/vm $DIST main"
     if [ "0$USE_QUBES_REPO_TESTING" -gt 0 ]; then
-        add_repo "deb [arch=amd64] http://HTTPS///deb.qubes-os.org/r${USE_QUBES_REPO_VERSION}/vm ${DIST}-testing main"
+        add_repo "deb [arch=amd64 signed-by=/usr/share/keyrings/qubes-archive-keyring.asc] https://HTTPS///deb.qubes-os.org/r${USE_QUBES_REPO_VERSION}/vm ${DIST}-testing main"
     fi
-    chroot $DIR apt-key add - < ${DEBIAN_PLUGIN_DIR}keys/qubes-debian-r${USE_QUBES_REPO_VERSION}.asc
+    cp ${DEBIAN_PLUGIN_DIR}keys/qubes-debian-r${USE_QUBES_REPO_VERSION}.asc "${DIR}/usr/share/keyrings/qubes-archive-keyring.asc"
 fi
 
 # ------------------------------------------------------------------------------

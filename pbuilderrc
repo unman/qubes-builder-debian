@@ -14,12 +14,12 @@ LOGLEVEL=I
 USECOLORS=auto
 
 case ${DISTRIBUTION} in
-    wheezy|jessie|stretch|buster|sid|experimental)
+    buster|bullseye|bookworm|trixie|forky|sid|experimental)
         DIST_VENDOR=debian
         MIRRORSITE=http://deb.debian.org/debian
         ;;
-    trusty|xenial|bionic)
-        DIST_VENDOR=qubuntu
+    bionic|focal|jammy)
+        DIST_VENDOR=ubuntu
         MIRRORSITE=http://archive.ubuntu.com/ubuntu
         ;;
     *)
@@ -57,7 +57,14 @@ BUILDRESULT="${CHROOT_DIR}/pbuilder/results"
 # specifying the components of the distribution, for instance to enable all
 # components on Debian use "main contrib non-free" and on Ubuntu "main
 # restricted universe multiverse"
-COMPONENTS="main"
+case ${DISTRIBUTION} in
+    buster|bullseye|bookworm|trixie|forky|sid|experimental)
+        COMPONENTS="main"
+        ;;
+    focal|jammy|lunar)
+        COMPONENTS="main restricted universe multiverse"
+        ;;
+esac
 #specify the cache for APT
 APTCACHE="$CACHEDIR"
 APTCACHEHARDLINK="yes"
@@ -180,3 +187,8 @@ CCACHEDIR=""
 #EXTRAPACKAGES=ccache
 #BINDMOUNTS="${BINDMOUNTS} ${CCACHE_DIR}"
 BINDMOUNTS="${BUILDER_REPO_DIR}:/tmp/qubes-deb"
+
+# qubes-builder is the thing building building the final packages, it doesn't
+# need to send *_source.changes to be actually built; and two .changes files
+# messes things up
+SOURCE_ONLY_CHANGES=no
